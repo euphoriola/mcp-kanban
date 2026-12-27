@@ -1,0 +1,1313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>mcp-kanban Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-2: #273449;
+      --surface-3: #334155;
+      --border: #334155;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --code-bg: rgba(99, 102, 241, 0.18);
+      --code-fg: #a5b4fc;
+      --doc-bg: rgba(16, 185, 129, 0.18);
+      --doc-fg: #6ee7b7;
+      --readonly-bg: rgba(245, 158, 11, 0.18);
+      --readonly-fg: #fcd34d;
+      --warn-bg: rgba(245, 158, 11, 0.15);
+      --warn-border: rgba(245, 158, 11, 0.5);
+      --warn-fg: #fde68a;
+      --danger: #f43f5e;
+      --danger-soft: rgba(244, 63, 94, 0.16);
+      --success: #10b981;
+      --success-soft: rgba(16, 185, 129, 0.16);
+      --human-bg: rgba(236, 72, 153, 0.14);
+      --human-border: rgba(236, 72, 153, 0.45);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 20px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.05rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+
+    .brand-tag {
+      font-size: 0.75rem;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-family: var(--mono);
+    }
+
+    .header-meta {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .failed-badge {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--danger-soft);
+      border: 1px solid rgba(244, 63, 94, 0.45);
+      color: #fda4af;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .failed-badge.visible {
+      display: inline-flex;
+    }
+
+    .sse-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+
+    .sse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--text-muted);
+    }
+
+    .sse-status.connected .sse-dot {
+      background: var(--success);
+      box-shadow: 0 0 8px rgba(16, 185, 129, 0.7);
+    }
+
+    .sse-status.reconnecting .sse-dot {
+      background: #f59e0b;
+    }
+
+    .sse-status.disconnected .sse-dot {
+      background: var(--danger);
+    }
+
+    button {
+      font-family: var(--sans);
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 0.8rem;
+      font-weight: 500;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    button:hover {
+      background: var(--surface-3);
+      border-color: #475569;
+    }
+
+    button.danger {
+      background: var(--danger-soft);
+      border-color: rgba(244, 63, 94, 0.45);
+      color: #fda4af;
+    }
+
+    button.danger:hover {
+      background: rgba(244, 63, 94, 0.28);
+    }
+
+    button.primary {
+      background: var(--accent-soft);
+      border-color: rgba(56, 189, 248, 0.5);
+      color: #bae6fd;
+    }
+
+    button.primary:hover {
+      background: rgba(56, 189, 248, 0.24);
+    }
+
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 370px;
+      min-height: 0;
+    }
+
+    .board-area {
+      padding: 16px;
+      overflow: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .failed-strip {
+      display: none;
+      background: var(--danger-soft);
+      border: 1px solid rgba(244, 63, 94, 0.45);
+      border-radius: 8px;
+      padding: 10px 14px;
+      gap: 10px;
+      flex-direction: column;
+    }
+
+    .failed-strip.visible {
+      display: flex;
+    }
+
+    .failed-strip-header {
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: #fda4af;
+    }
+
+    .failed-strip-items {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .columns {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(220px, 1fr));
+      gap: 14px;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .column {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .column-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.82rem;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+
+    .column-count {
+      background: var(--surface-2);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 0.75rem;
+      font-family: var(--mono);
+    }
+
+    .column-body {
+      padding: 10px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      flex: 1;
+    }
+
+    .empty-col {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      text-align: center;
+      padding: 18px 8px;
+      opacity: 0.7;
+    }
+
+    .task-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 11px 12px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color 0.15s ease, transform 0.1s ease;
+    }
+
+    .task-card:hover {
+      border-color: var(--accent);
+      transform: translateY(-1px);
+    }
+
+    .task-card.has-feedback {
+      border-left: 3px solid #f59e0b;
+    }
+
+    .card-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .task-title {
+      font-size: 0.88rem;
+      font-weight: 600;
+      line-height: 1.35;
+      word-break: break-word;
+    }
+
+    .lane-badge {
+      font-size: 0.7rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      flex-shrink: 0;
+    }
+
+    .lane-code {
+      background: var(--code-bg);
+      color: var(--code-fg);
+    }
+
+    .lane-doc {
+      background: var(--doc-bg);
+      color: var(--doc-fg);
+    }
+
+    .lane-readonly {
+      background: var(--readonly-bg);
+      color: var(--readonly-fg);
+    }
+
+    .card-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.75rem;
+      color: var(--text-muted);
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .card-running {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 6px;
+      border-top: 1px dashed var(--border);
+      font-size: 0.76rem;
+    }
+
+    .agent-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--accent);
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .pulse-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
+      animation: pulse 1.4s infinite ease-in-out;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.3; }
+    }
+
+    .timer {
+      font-family: var(--mono);
+      color: var(--text-muted);
+      font-size: 0.74rem;
+      flex-shrink: 0;
+    }
+
+    .cancel-btn {
+      padding: 3px 8px;
+      font-size: 0.72rem;
+    }
+
+    .stream-panel {
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .panel-header {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.85rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .event-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .event-item {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px 10px;
+      font-size: 0.78rem;
+      line-height: 1.4;
+    }
+
+    .event-item.event-HUMAN_NOTE {
+      background: var(--human-bg);
+      border-color: var(--human-border);
+    }
+
+    .event-item.event-PROGRESS {
+      border-left: 3px solid var(--accent);
+    }
+
+    .event-item.event-VERIFIER_FAIL,
+    .event-item.event-RUN_FAILED {
+      border-left: 3px solid var(--danger);
+    }
+
+    .event-item.event-VERIFIER_PASS,
+    .event-item.event-TASK_DONE {
+      border-left: 3px solid var(--success);
+    }
+
+    .event-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 4px;
+      font-size: 0.71rem;
+      color: var(--text-muted);
+      font-family: var(--mono);
+    }
+
+    .event-type {
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .event-summary {
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+
+    .note-form {
+      border-top: 1px solid var(--border);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: var(--surface);
+    }
+
+    .note-form label {
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .note-form select,
+    .note-form textarea {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text);
+      padding: 7px 9px;
+      font-family: var(--sans);
+      font-size: 0.8rem;
+    }
+
+    .note-form textarea {
+      resize: vertical;
+      min-height: 60px;
+    }
+
+    .note-form-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .note-feedback {
+      font-size: 0.74rem;
+      color: var(--text-muted);
+    }
+
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.65);
+      display: none;
+      justify-content: flex-end;
+      z-index: 50;
+    }
+
+    .drawer-backdrop.open {
+      display: flex;
+    }
+
+    .drawer {
+      width: min(680px, 95vw);
+      height: 100%;
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .drawer-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      gap: 12px;
+    }
+
+    .drawer-header h2 {
+      margin: 0;
+      font-size: 1rem;
+      line-height: 1.3;
+    }
+
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .drawer-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .drawer-section h3 {
+      margin: 0;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+
+    .meta-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      font-family: var(--mono);
+    }
+
+    .meta-chip {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 3px 8px;
+    }
+
+    .text-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 10px 12px;
+      font-size: 0.84rem;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .feedback-box {
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn-fg);
+      border-radius: 7px;
+      padding: 10px 12px;
+      font-size: 0.84rem;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .section-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    pre.code-view {
+      margin: 0;
+      background: #0b1120;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 10px 12px;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      line-height: 1.45;
+      overflow-x: auto;
+      max-height: 300px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    details {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+
+    summary {
+      cursor: pointer;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .log-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 10px 0 8px;
+      flex-wrap: wrap;
+    }
+
+    .log-controls select {
+      flex: 1;
+      min-width: 180px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+    }
+
+    @media (max-width: 1100px) {
+      body {
+        height: auto;
+        overflow: auto;
+      }
+      main {
+        grid-template-columns: 1fr;
+      }
+      .columns {
+        grid-template-columns: repeat(2, minmax(220px, 1fr));
+      }
+      .stream-panel {
+        border-left: none;
+        border-top: 1px solid var(--border);
+        min-height: 420px;
+      }
+    }
+
+    @media (max-width: 640px) {
+      .columns {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>mcp-kanban</h1>
+      <span class="brand-tag">/mcp + SSE</span>
+    </div>
+    <div class="header-meta">
+      <button id="failedBadge" class="failed-badge" type="button"></button>
+      <div id="sseStatus" class="sse-status reconnecting">
+        <span class="sse-dot"></span>
+        <span id="sseStatusText">Connecting...</span>
+      </div>
+      <button id="refreshBoardBtn" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="board-area" aria-label="Kanban Board">
+      <div id="failedStrip" class="failed-strip">
+        <div class="failed-strip-header">Failed Tasks</div>
+        <div id="failedStripItems" class="failed-strip-items"></div>
+      </div>
+
+      <div class="columns">
+        <div class="column" data-status="TODO">
+          <div class="column-header">
+            <span>TODO</span>
+            <span class="column-count" id="count-TODO">0</span>
+          </div>
+          <div class="column-body" id="col-TODO"></div>
+        </div>
+
+        <div class="column" data-status="IN_PROGRESS">
+          <div class="column-header">
+            <span>IN_PROGRESS</span>
+            <span class="column-count" id="count-IN_PROGRESS">0</span>
+          </div>
+          <div class="column-body" id="col-IN_PROGRESS"></div>
+        </div>
+
+        <div class="column" data-status="REVIEW">
+          <div class="column-header">
+            <span>REVIEW</span>
+            <span class="column-count" id="count-REVIEW">0</span>
+          </div>
+          <div class="column-body" id="col-REVIEW"></div>
+        </div>
+
+        <div class="column" data-status="DONE">
+          <div class="column-header">
+            <span>DONE</span>
+            <span class="column-count" id="count-DONE">0</span>
+          </div>
+          <div class="column-body" id="col-DONE"></div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="stream-panel" aria-label="Live Event Stream">
+      <div class="panel-header">
+        <span>Live Event Stream</span>
+        <span class="column-count" id="eventCount">0</span>
+      </div>
+      <div id="eventList" class="event-list"></div>
+      <form id="humanNoteForm" class="note-form">
+        <label for="noteTaskSelect">Human Note (delivered to Coordinator)</label>
+        <select id="noteTaskSelect" name="task_id">
+          <option value="">General board note (no task)</option>
+        </select>
+        <textarea id="noteMessage" name="message" placeholder="Write guidance or feedback for the Coordinator..." required></textarea>
+        <div class="note-form-actions">
+          <span id="noteFeedback" class="note-feedback"></span>
+          <button class="primary" type="submit">Send Human Note</button>
+        </div>
+      </form>
+    </aside>
+  </main>
+
+  <div id="drawerBackdrop" class="drawer-backdrop" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+    <div class="drawer">
+      <div class="drawer-header">
+        <h2 id="drawerTitle">Task Details</h2>
+        <button id="closeDrawerBtn" type="button">Close</button>
+      </div>
+      <div class="drawer-body">
+        <div class="meta-grid" id="drawerMeta"></div>
+
+        <div class="drawer-section">
+          <h3>Description</h3>
+          <div id="drawerDescription" class="text-box"></div>
+        </div>
+
+        <div class="drawer-section" id="drawerCriteriaWrap" style="display: none;">
+          <h3>Acceptance Criteria</h3>
+          <div id="drawerCriteria" class="text-box"></div>
+        </div>
+
+        <div class="drawer-section" id="drawerFeedbackWrap" style="display: none;">
+          <h3>Review Feedback</h3>
+          <div id="drawerFeedback" class="feedback-box"></div>
+        </div>
+
+        <div class="drawer-section">
+          <div class="section-bar">
+            <h3>Git Diff</h3>
+            <button id="refreshDiffBtn" type="button">Refresh Diff</button>
+          </div>
+          <pre id="drawerDiff" class="code-view">Loading git diff...</pre>
+        </div>
+
+        <details id="drawerLogDetails">
+          <summary>Raw Run Log (click to expand)</summary>
+          <div class="log-controls">
+            <select id="drawerRunSelect"></select>
+            <button id="refreshLogBtn" type="button">Load Log</button>
+          </div>
+          <pre id="drawerLogContent" class="code-view">No run selected.</pre>
+        </details>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const COLUMNS = ["TODO", "IN_PROGRESS", "REVIEW", "DONE"];
+      const state = {
+        tasks: [],
+        activeRuns: [],
+        recentRuns: [],
+        events: [],
+        seenEventIds: new Set(),
+        selectedTaskId: null,
+        boardRefreshTimer: null,
+        eventSource: null
+      };
+
+      const el = {
+        sseStatus: document.getElementById("sseStatus"),
+        sseStatusText: document.getElementById("sseStatusText"),
+        refreshBoardBtn: document.getElementById("refreshBoardBtn"),
+        failedBadge: document.getElementById("failedBadge"),
+        failedStrip: document.getElementById("failedStrip"),
+        failedStripItems: document.getElementById("failedStripItems"),
+        eventList: document.getElementById("eventList"),
+        eventCount: document.getElementById("eventCount"),
+        humanNoteForm: document.getElementById("humanNoteForm"),
+        noteTaskSelect: document.getElementById("noteTaskSelect"),
+        noteMessage: document.getElementById("noteMessage"),
+        noteFeedback: document.getElementById("noteFeedback"),
+        drawerBackdrop: document.getElementById("drawerBackdrop"),
+        closeDrawerBtn: document.getElementById("closeDrawerBtn"),
+        drawerTitle: document.getElementById("drawerTitle"),
+        drawerMeta: document.getElementById("drawerMeta"),
+        drawerDescription: document.getElementById("drawerDescription"),
+        drawerCriteriaWrap: document.getElementById("drawerCriteriaWrap"),
+        drawerCriteria: document.getElementById("drawerCriteria"),
+        drawerFeedbackWrap: document.getElementById("drawerFeedbackWrap"),
+        drawerFeedback: document.getElementById("drawerFeedback"),
+        drawerDiff: document.getElementById("drawerDiff"),
+        refreshDiffBtn: document.getElementById("refreshDiffBtn"),
+        drawerLogDetails: document.getElementById("drawerLogDetails"),
+        drawerRunSelect: document.getElementById("drawerRunSelect"),
+        refreshLogBtn: document.getElementById("refreshLogBtn"),
+        drawerLogContent: document.getElementById("drawerLogContent")
+      };
+
+      function parseUtcTimestamp(ts) {
+        if (!ts) return null;
+        const normalized = ts.includes("T") ? ts : ts.replace(" ", "T") + "Z";
+        const ms = Date.parse(normalized);
+        return Number.isFinite(ms) ? ms : null;
+      }
+
+      function formatElapsed(startedAt) {
+        const startMs = parseUtcTimestamp(startedAt);
+        if (startMs === null) return "--:--";
+        const diffSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+        const mins = Math.floor(diffSec / 60);
+        const secs = diffSec % 60;
+        const hours = Math.floor(mins / 60);
+        if (hours > 0) {
+          return `${hours}h ${String(mins % 60).padStart(2, "0")}m`;
+        }
+        return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+      }
+
+      function updateTimers() {
+        const timerNodes = document.querySelectorAll("[data-started-at]");
+        for (const node of timerNodes) {
+          node.textContent = formatElapsed(node.getAttribute("data-started-at"));
+        }
+      }
+
+      function setSseStatus(statusClass, text) {
+        el.sseStatus.className = `sse-status ${statusClass}`;
+        el.sseStatusText.textContent = text;
+      }
+
+      function createTextEl(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+      }
+
+      function activeRunForTask(taskId) {
+        return state.activeRuns.find((r) => r.task_id === taskId) || null;
+      }
+
+      function runsForTask(taskId) {
+        const combined = new Map();
+        for (const r of state.recentRuns) {
+          if (r.task_id === taskId) combined.set(r.id, r);
+        }
+        for (const r of state.activeRuns) {
+          if (r.task_id === taskId) combined.set(r.id, r);
+        }
+        return Array.from(combined.values()).reverse();
+      }
+
+      async function cancelRun(runId) {
+        try {
+          const resp = await fetch(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ reason: "Canceled from Web Dashboard" })
+          });
+          if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            alert(err.detail || `Cancel failed (${resp.status})`);
+          }
+          await fetchBoard();
+        } catch (err) {
+          alert(`Cancel failed: ${err.message}`);
+        }
+      }
+
+      function renderTaskCard(task) {
+        const card = document.createElement("article");
+        card.className = "task-card" + (task.review_feedback ? " has-feedback" : "");
+        card.addEventListener("click", () => openDrawer(task.id));
+
+        const top = createTextEl("div", "card-top");
+        top.appendChild(createTextEl("div", "task-title", task.title));
+        top.appendChild(createTextEl("span", `lane-badge lane-${task.lane}`, task.lane));
+        card.appendChild(top);
+
+        const meta = createTextEl("div", "card-meta");
+        meta.appendChild(createTextEl("span", "", `Attempts: ${task.attempt_count}`));
+        if (task.review_feedback) {
+          meta.appendChild(createTextEl("span", "", "Has feedback"));
+        }
+        card.appendChild(meta);
+
+        const activeRun = activeRunForTask(task.id);
+        if (activeRun) {
+          const runBar = createTextEl("div", "card-running");
+          const agentPill = createTextEl("span", "agent-pill");
+          agentPill.appendChild(createTextEl("span", "pulse-dot"));
+          agentPill.appendChild(createTextEl("span", "", activeRun.agent_name));
+          runBar.appendChild(agentPill);
+
+          const timer = createTextEl("span", "timer", formatElapsed(activeRun.started_at));
+          timer.setAttribute("data-started-at", activeRun.started_at);
+          runBar.appendChild(timer);
+
+          const cancelBtn = createTextEl("button", "danger cancel-btn", "Cancel");
+          cancelBtn.type = "button";
+          cancelBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            cancelRun(activeRun.id);
+          });
+          runBar.appendChild(cancelBtn);
+          card.appendChild(runBar);
+        }
+
+        return card;
+      }
+
+      function renderBoard() {
+        for (const colStatus of COLUMNS) {
+          const colBody = document.getElementById(`col-${colStatus}`);
+          const countEl = document.getElementById(`count-${colStatus}`);
+          const colTasks = state.tasks.filter((t) => t.status === colStatus);
+          countEl.textContent = String(colTasks.length);
+          colBody.innerHTML = "";
+          if (colTasks.length === 0) {
+            colBody.appendChild(createTextEl("div", "empty-col", "No tasks"));
+          } else {
+            for (const task of colTasks) {
+              colBody.appendChild(renderTaskCard(task));
+            }
+          }
+        }
+
+        const failedTasks = state.tasks.filter((t) => t.status === "FAILED");
+        if (failedTasks.length > 0) {
+          el.failedBadge.textContent = `FAILED: ${failedTasks.length}`;
+          el.failedBadge.classList.add("visible");
+          el.failedStrip.classList.add("visible");
+          el.failedStripItems.innerHTML = "";
+          for (const ft of failedTasks) {
+            const btn = createTextEl("button", "danger", `${ft.title} (${ft.lane})`);
+            btn.type = "button";
+            btn.addEventListener("click", () => openDrawer(ft.id));
+            el.failedStripItems.appendChild(btn);
+          }
+        } else {
+          el.failedBadge.classList.remove("visible");
+          el.failedStrip.classList.remove("visible");
+        }
+
+        const currentSelectVal = el.noteTaskSelect.value;
+        el.noteTaskSelect.innerHTML = "";
+        const defaultOpt = document.createElement("option");
+        defaultOpt.value = "";
+        defaultOpt.textContent = "General board note (no task)";
+        el.noteTaskSelect.appendChild(defaultOpt);
+        for (const task of state.tasks) {
+          const opt = document.createElement("option");
+          opt.value = task.id;
+          opt.textContent = `[${task.status}] ${task.title}`;
+          el.noteTaskSelect.appendChild(opt);
+        }
+        el.noteTaskSelect.value = currentSelectVal;
+
+        if (state.selectedTaskId && el.drawerBackdrop.classList.contains("open")) {
+          renderDrawerTaskDetails();
+        }
+      }
+
+      function appendEvent(ev, renderImmediately = true) {
+        if (!ev || typeof ev.id !== "number" || state.seenEventIds.has(ev.id)) {
+          return false;
+        }
+        state.seenEventIds.add(ev.id);
+        state.events.push(ev);
+        if (state.events.length > 250) {
+          const dropped = state.events.shift();
+          if (dropped) state.seenEventIds.delete(dropped.id);
+        }
+        if (renderImmediately) {
+          renderEvents();
+        }
+        return true;
+      }
+
+      function renderEvents() {
+        const nearBottom =
+          el.eventList.scrollHeight - el.eventList.scrollTop - el.eventList.clientHeight < 60;
+        el.eventCount.textContent = String(state.events.length);
+        el.eventList.innerHTML = "";
+
+        for (const ev of state.events) {
+          const item = createTextEl("div", `event-item event-${ev.event_type}`);
+          const head = createTextEl("div", "event-head");
+          const left = createTextEl("span", "event-type", `${ev.event_type} · ${ev.source}`);
+          const right = createTextEl("span", "", `#${ev.id}`);
+          head.appendChild(left);
+          head.appendChild(right);
+          item.appendChild(head);
+
+          const text = ev.event_type === "PROGRESS"
+            ? `[PROGRESS] ${ev.summary}`
+            : ev.summary;
+          item.appendChild(createTextEl("div", "event-summary", text));
+          el.eventList.appendChild(item);
+        }
+
+        if (nearBottom || state.events.length <= 20) {
+          el.eventList.scrollTop = el.eventList.scrollHeight;
+        }
+      }
+
+      async function fetchBoard() {
+        try {
+          const resp = await fetch("/api/board?recent_events_limit=60");
+          if (!resp.ok) return;
+          const data = await resp.json();
+          state.tasks = data.tasks || [];
+          state.activeRuns = data.active_runs || [];
+          state.recentRuns = data.recent_runs || [];
+          let added = false;
+          for (const ev of data.recent_events || []) {
+            if (appendEvent(ev, false)) added = true;
+          }
+          if (added) renderEvents();
+          renderBoard();
+        } catch (_err) {
+          // Will recover via SSE or manual refresh
+        }
+      }
+
+      function scheduleBoardRefresh() {
+        if (state.boardRefreshTimer !== null) return;
+        state.boardRefreshTimer = window.setTimeout(() => {
+          state.boardRefreshTimer = null;
+          fetchBoard();
+        }, 180);
+      }
+
+      function connectStream() {
+        if (state.eventSource) {
+          state.eventSource.close();
+        }
+        setSseStatus("reconnecting", "Connecting...");
+        const es = new EventSource("/api/stream");
+        state.eventSource = es;
+
+        const handleSsePayload = (rawEvent) => {
+          try {
+            const ev = JSON.parse(rawEvent.data);
+            appendEvent(ev, true);
+            if (ev.event_type !== "PROGRESS") {
+              scheduleBoardRefresh();
+            }
+          } catch (_err) {
+            // Ignore malformed SSE payload
+          }
+        };
+
+        es.onopen = () => {
+          setSseStatus("connected", "Connected");
+          fetchBoard();
+        };
+
+        es.onerror = () => {
+          if (es.readyState === EventSource.CLOSED) {
+            setSseStatus("disconnected", "Disconnected");
+          } else {
+            setSseStatus("reconnecting", "Reconnecting...");
+          }
+        };
+
+        const knownTypes = [
+          "TASK_CREATED",
+          "RUN_STARTED",
+          "PROGRESS",
+          "RUN_SUCCEEDED",
+          "TASK_REVIEW",
+          "TASK_DONE",
+          "RUN_FAILED",
+          "RUN_CANCELED",
+          "VERIFIER_PASS",
+          "VERIFIER_FAIL",
+          "HUMAN_NOTE"
+        ];
+        for (const t of knownTypes) {
+          es.addEventListener(t, handleSsePayload);
+        }
+        es.onmessage = handleSsePayload;
+      }
+
+      async function loadDiff() {
+        el.drawerDiff.textContent = "Loading git diff...";
+        try {
+          const resp = await fetch("/api/diff");
+          if (!resp.ok) {
+            el.drawerDiff.textContent = `Failed to load diff (${resp.status})`;
+            return;
+          }
+          const data = await resp.json();
+          let content = data.diff || "(No uncommitted git diff)";
+          if (data.truncated) {
+            content += `\n\n--- Truncated (${data.total_bytes} total bytes) ---`;
+          }
+          el.drawerDiff.textContent = content;
+        } catch (err) {
+          el.drawerDiff.textContent = `Error loading diff: ${err.message}`;
+        }
+      }
+
+      async function loadSelectedRunLog() {
+        const runId = el.drawerRunSelect.value;
+        if (!runId) {
+          el.drawerLogContent.textContent = "No run selected.";
+          return;
+        }
+        el.drawerLogContent.textContent = "Loading run log...";
+        try {
+          const resp = await fetch(`/api/runs/${encodeURIComponent(runId)}/log`);
+          if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            el.drawerLogContent.textContent = err.detail || `Log unavailable (${resp.status})`;
+            return;
+          }
+          const data = await resp.json();
+          let text = data.content || "(Log is empty)";
+          if (data.truncated) {
+            text += "\n\n--- Log truncated ---";
+          }
+          el.drawerLogContent.textContent = text;
+        } catch (err) {
+          el.drawerLogContent.textContent = `Error loading log: ${err.message}`;
+        }
+      }
+
+      function renderDrawerTaskDetails() {
+        const task = state.tasks.find((t) => t.id === state.selectedTaskId);
+        if (!task) return;
+
+        el.drawerTitle.textContent = task.title;
+        el.drawerMeta.innerHTML = "";
+        for (const chip of [
+          `id: ${task.id}`,
+          `status: ${task.status}`,
+          `lane: ${task.lane}`,
+          `attempts: ${task.attempt_count}`
+        ]) {
+          el.drawerMeta.appendChild(createTextEl("span", "meta-chip", chip));
+        }
+
+        el.drawerDescription.textContent = task.description || "";
+        if (task.acceptance_criteria) {
+          el.drawerCriteriaWrap.style.display = "flex";
+          el.drawerCriteria.textContent = task.acceptance_criteria;
+        } else {
+          el.drawerCriteriaWrap.style.display = "none";
+        }
+
+        if (task.review_feedback) {
+          el.drawerFeedbackWrap.style.display = "flex";
+          el.drawerFeedback.textContent = task.review_feedback;
+        } else {
+          el.drawerFeedbackWrap.style.display = "none";
+        }
+
+        const taskRuns = runsForTask(task.id);
+        const prevRunId = el.drawerRunSelect.value;
+        el.drawerRunSelect.innerHTML = "";
+        if (taskRuns.length === 0) {
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "No runs yet";
+          el.drawerRunSelect.appendChild(opt);
+        } else {
+          for (const run of taskRuns) {
+            const opt = document.createElement("option");
+            opt.value = run.id;
+            opt.textContent = `${run.role} · ${run.agent_name} · ${run.status} (${run.id})`;
+            el.drawerRunSelect.appendChild(opt);
+          }
+          if (taskRuns.some((r) => r.id === prevRunId)) {
+            el.drawerRunSelect.value = prevRunId;
+          }
+        }
+      }
+
+      function openDrawer(taskId) {
+        state.selectedTaskId = taskId;
+        el.drawerLogDetails.open = false;
+        el.drawerLogContent.textContent = "Expand to load run log.";
+        renderDrawerTaskDetails();
+        el.drawerBackdrop.classList.add("open");
+        loadDiff();
+      }
+
+      function closeDrawer() {
+        el.drawerBackdrop.classList.remove("open");
+        state.selectedTaskId = null;
+      }
+
+      el.refreshBoardBtn.addEventListener("click", fetchBoard);
+      el.failedBadge.addEventListener("click", () => {
+        const firstFailed = state.tasks.find((t) => t.status === "FAILED");
+        if (firstFailed) openDrawer(firstFailed.id);
+      });
+      el.closeDrawerBtn.addEventListener("click", closeDrawer);
+      el.drawerBackdrop.addEventListener("click", (ev) => {
+        if (ev.target === el.drawerBackdrop) closeDrawer();
+      });
+      el.refreshDiffBtn.addEventListener("click", loadDiff);
+      el.refreshLogBtn.addEventListener("click", loadSelectedRunLog);
+      el.drawerRunSelect.addEventListener("change", () => {
+        if (el.drawerLogDetails.open) loadSelectedRunLog();
+      });
+      el.drawerLogDetails.addEventListener("toggle", () => {
+        if (el.drawerLogDetails.open) loadSelectedRunLog();
+      });
+
+      el.humanNoteForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const message = el.noteMessage.value.trim();
+        if (!message) {
+          el.noteFeedback.textContent = "Message is required.";
+          return;
+        }
+        el.noteFeedback.textContent = "Sending...";
+        try {
+          const resp = await fetch("/api/human-note", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              message,
+              task_id: el.noteTaskSelect.value || null
+            })
+          });
+          if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            el.noteFeedback.textContent = err.detail || `Error (${resp.status})`;
+            return;
+          }
+          el.noteMessage.value = "";
+          el.noteFeedback.textContent = "Sent to Coordinator queue.";
+        } catch (err) {
+          el.noteFeedback.textContent = `Send failed: ${err.message}`;
+        }
+      });
+
+      window.setInterval(updateTimers, 1000);
+      fetchBoard();
+      connectStream();
+    })();
+  </script>
+</body>
+</html>

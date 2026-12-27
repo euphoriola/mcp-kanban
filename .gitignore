@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# mcp-kanban local runtime & personal config
+.board/
+agents.yaml
+

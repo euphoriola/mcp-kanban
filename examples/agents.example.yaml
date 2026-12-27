@@ -1,0 +1,33 @@
+# Copy to agents.yaml in repo root (ignored by git) and adjust paths/models.
+# Put actual API keys in .env (also ignored by git), never commit secrets.
+
+repo: "/path/to/your/git-repo"
+default_timeout_minutes: 15
+
+agents:
+  worker-code-claude:
+    adapter: claude                # claude | codex | opencode
+    role: worker                   # worker | verifier
+    allowed_lanes: ["code"]        # only accepts code lane tasks
+    model: "qwen3-coder-plus"
+    base_url: "https://your-anthropic-compatible-endpoint"
+    api_key_env: "CN_ANTHROPIC_KEY"
+    description: "Primary code worker (Anthropic-compatible endpoint)"
+
+  worker-doc-opencode:
+    adapter: opencode
+    role: worker
+    allowed_lanes: ["doc", "readonly"] # can run in parallel with code worker
+    model: "my-provider/deepseek-v3"
+    base_url: "https://your-chat-completions-endpoint/v1"
+    api_key_env: "CN_OPENAI_KEY"
+    description: "Doc and research worker (OpenAI Chat Completions endpoint)"
+
+  verifier-codex:
+    adapter: codex
+    role: verifier
+    allowed_lanes: ["code", "doc"] # inherits target task lane automatically
+    model: "gpt-5.3-codex"
+    reasoning_effort: "high"
+    auth_mode: "subscription"      # reuse local codex login, or set api_key_env
+    description: "Independent verifier (reviews git diff and runs tests)"
