@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal
@@ -15,6 +17,16 @@ from mcp_kanban.models import AgentPublicInfo, ConfigError, Lane, NotFoundError,
 
 MIN_SECRET_REDACT_LEN = 8
 REDACTED_PLACEHOLDER = "***REDACTED***"
+_SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def repo_storage_slug(repo_path: Path) -> str:
+    """Return a deterministic, filesystem-safe `<name>-<hash10>` folder name for a repo."""
+    resolved = Path(repo_path).resolve()
+    raw_name = resolved.name or "repo"
+    safe_name = _SAFE_SLUG_RE.sub("-", raw_name).strip(".-")[:40] or "repo"
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:10]
+    return f"{safe_name}-{digest}"
 
 
 class SecretRedactor:
@@ -117,7 +129,7 @@ class AppConfig(BaseModel):
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    repo: Path
+    repo: Path | None = None
     default_timeout_minutes: int = 15
     board_dir: Path | None = None
     agents: dict[str, AgentConfig]
@@ -147,14 +159,21 @@ class AppConfig(BaseModel):
 
     @model_validator(mode="after")
     def _finalize_defaults(self) -> AppConfig:
-        self.repo = Path(self.repo).resolve()
+        if self.repo is not None:
+            self.repo = Path(self.repo).resolve()
         if self.board_dir is None:
-            self.board_dir = (self.repo / ".board").resolve()
+            base = self.repo if self.repo is not None else Path.cwd()
+            self.board_dir = (base / ".board").resolve()
         else:
             self.board_dir = Path(self.board_dir).resolve()
         if not self.redactor._secrets and self.secrets:
             self.redactor = SecretRedactor(self.secrets.values())
         return self
+
+    def repo_board_dir(self, repo_path: Path) -> Path:
+        """Return isolated `.board/repos/<name>-<hash10>` directory for a target repo."""
+        assert self.board_dir is not None
+        return (self.board_dir / "repos" / repo_storage_slug(repo_path)).resolve()
 
     @property
     def db_path(self) -> Path:
@@ -254,20 +273,26 @@ def load_config(
 
     config_dir = cfg_path.parent
 
+    repo_path: Path | None = None
     if repo_override is not None:
-        raw_repo_path = Path(repo_override)
-        repo_path = (
-            raw_repo_path.resolve()
-            if raw_repo_path.is_absolute()
-            else (Path.cwd() / raw_repo_path).resolve()
-        )
+        raw_override = str(repo_override).strip()
+        if raw_override:
+            raw_repo_path = Path(raw_override).expanduser()
+            repo_path = (
+                raw_repo_path.resolve()
+                if raw_repo_path.is_absolute()
+                else (Path.cwd() / raw_repo_path).resolve()
+            )
     else:
         raw_repo = raw_data.get("repo")
-        if not isinstance(raw_repo, str) or not raw_repo.strip():
-            raise ConfigError("Configuration must define a non-empty 'repo' path")
-        repo_path = _resolve_path(raw_repo.strip(), config_dir)
+        if raw_repo is not None:
+            if not isinstance(raw_repo, str):
+                raise ConfigError("Configuration 'repo' must be a string path when provided")
+            stripped_repo = raw_repo.strip()
+            if stripped_repo:
+                repo_path = _resolve_path(Path(stripped_repo).expanduser(), config_dir)
 
-    if verify_repo and (not repo_path.exists() or not repo_path.is_dir()):
+    if verify_repo and repo_path is not None and (not repo_path.exists() or not repo_path.is_dir()):
         raise ConfigError(f"Configured repo directory does not exist: {repo_path}")
 
     raw_board_dir = raw_data.get("board_dir")

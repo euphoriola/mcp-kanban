@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import FrameType
 
+import uvicorn
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from mcp.server.transport_security import TransportSecuritySettings
@@ -19,6 +22,7 @@ from mcp_kanban.events import EventBroadcaster
 from mcp_kanban.git_ops import async_get_diff
 from mcp_kanban.mcp_server import build_mcp_server
 from mcp_kanban.models import (
+    BoardSnapshot,
     ConflictError,
     Event,
     InvalidTransitionError,
@@ -27,11 +31,129 @@ from mcp_kanban.models import (
     ValidationError,
 )
 from mcp_kanban.runner import RunManager
+from mcp_kanban.workspace import ActiveWorkspace, WorkspaceManager
 
 STATIC_INDEX_PATH = Path(__file__).resolve().parent / "static" / "index.html"
 MAX_DIFF_BYTES = 200_000
 MAX_LOG_BYTES = 512 * 1024
 SSE_KEEPALIVE_SECONDS = 15.0
+DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT = 3
+
+
+async def _close_mcp_sessions(app: FastAPI) -> None:
+    """Terminate active stateful MCP Streamable HTTP sessions so SSE streams close promptly."""
+    mcp_obj = getattr(app.state, "mcp", None)
+    session_manager = getattr(mcp_obj, "_session_manager", None) if mcp_obj is not None else None
+    if session_manager is None:
+        return
+    transports = list(getattr(session_manager, "_server_instances", {}).values())
+    for transport in transports:
+        if not getattr(transport, "is_terminated", False):
+            try:
+                await transport.terminate()
+            except Exception:
+                pass
+
+
+class KanbanUvicornServer(uvicorn.Server):
+    """Uvicorn Server that cleanly tears down SSE & MCP streams on Ctrl+C / SIGTERM.
+
+    Fixes two shutdown hangs with long-lived HTTP/SSE streams on Python 3.12+:
+    1. Signals `app.state.shutdown_event` and terminates MCP Streamable HTTP sessions
+       immediately on exit (before uvicorn waits for active connections to drain, which
+       otherwise deadlocks because FastAPI's lifespan `finally` runs *after* draining).
+    2. Aborts lingering client transports on force-exit (2nd Ctrl+C) or graceful-shutdown
+       timeout so Python 3.12+ `asyncio.Server.wait_closed()` never blocks indefinitely.
+    """
+
+    def __init__(self, config: uvicorn.Config, app: FastAPI) -> None:
+        super().__init__(config)
+        self._kanban_app = app
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        self._loop = asyncio.get_running_loop()
+        await super().startup(sockets=sockets)
+
+    def _abort_server_clients(self) -> None:
+        for server in self.servers:
+            abort_clients = getattr(server, "abort_clients", None)
+            if callable(abort_clients):
+                try:
+                    abort_clients()
+                except Exception:
+                    pass
+
+    def _on_exit_signal(self, force: bool) -> None:
+        shutdown_event: asyncio.Event | None = getattr(
+            self._kanban_app.state, "shutdown_event", None
+        )
+        if shutdown_event is not None:
+            shutdown_event.set()
+        if force:
+            self._abort_server_clients()
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        super().handle_exit(sig, frame)
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._on_exit_signal, self.force_exit)
+            except RuntimeError:
+                pass
+        else:
+            self._on_exit_signal(self.force_exit)
+
+    async def _wait_tasks_to_complete(self) -> None:
+        try:
+            if self.server_state.connections and not self.force_exit:
+                while self.server_state.connections and not self.force_exit:
+                    await asyncio.sleep(0.05)
+
+            if self.server_state.tasks and not self.force_exit:
+                while self.server_state.tasks and not self.force_exit:
+                    await asyncio.sleep(0.05)
+
+            if self.force_exit:
+                self._abort_server_clients()
+
+            for server in self.servers:
+                await server.wait_closed()
+        except asyncio.CancelledError:
+            self._abort_server_clients()
+            raise
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        self._on_exit_signal(force=self.force_exit)
+        await _close_mcp_sessions(self._kanban_app)
+        try:
+            await super().shutdown(sockets=sockets)
+        finally:
+            self._abort_server_clients()
+            if self.force_exit:
+                workspace = getattr(self._kanban_app.state, "workspace", None)
+                if workspace is not None:
+                    await workspace.shutdown()
+
+
+def create_uvicorn_server(
+    app: FastAPI,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    log_level: str = "info",
+    timeout_graceful_shutdown: int = DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
+) -> KanbanUvicornServer:
+    """Build a KanbanUvicornServer configured with bounded graceful shutdown."""
+    uv_config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level=log_level,
+        lifespan="on",
+        timeout_graceful_shutdown=timeout_graceful_shutdown,
+    )
+    return KanbanUvicornServer(uv_config, app=app)
 
 
 class CancelRunRequest(BaseModel):
@@ -43,6 +165,16 @@ class HumanNoteRequest(BaseModel):
     note: str | None = None
     summary: str | None = None
     task_id: str | None = None
+
+
+class SetRepoRequest(BaseModel):
+    repo_path: str
+    keep_existing: bool = False
+
+
+class ClearBoardRequest(BaseModel):
+    include_done: bool = False
+    reason: str = ""
 
 
 def _build_transport_security(host: str) -> TransportSecuritySettings:
@@ -97,8 +229,8 @@ def _format_sse_event(event: Event) -> str:
     return f"id: {event.id}\nevent: {event.event_type}\ndata: {payload}\n\n"
 
 
-def _resolve_run_log_path(config: AppConfig, run_id: str, raw_log_path: str) -> Path:
-    logs_dir = config.logs_dir.resolve()
+def _resolve_run_log_path(logs_dir: Path, run_id: str, raw_log_path: str) -> Path:
+    logs_dir = logs_dir.resolve()
     if not raw_log_path:
         candidate = (logs_dir / f"{run_id}.log").resolve()
     else:
@@ -124,19 +256,20 @@ def create_app(
     host: str = "127.0.0.1",
 ) -> FastAPI:
     """Create the FastAPI application with Web/SSE routes and mounted /mcp server."""
-    resolved_db = db if db is not None else Database(config.db_path)
+    shutdown_event = asyncio.Event()
     resolved_broadcaster = broadcaster if broadcaster is not None else EventBroadcaster()
-    resolved_runner = (
-        runner
-        if runner is not None
-        else RunManager(config=config, db=resolved_db, broadcaster=resolved_broadcaster)
+    workspace = WorkspaceManager(
+        config=config,
+        broadcaster=resolved_broadcaster,
+        db=db,
+        runner=runner,
+        shutdown_event=shutdown_event,
     )
 
     mcp = build_mcp_server(
         config=config,
-        db=resolved_db,
+        workspace=workspace,
         broadcaster=resolved_broadcaster,
-        runner=resolved_runner,
     )
     transport_security = _build_transport_security(host)
     mcp_subapp = mcp.streamable_http_app(
@@ -146,29 +279,31 @@ def create_app(
         transport_security=transport_security,
     )
 
-    shutdown_event = asyncio.Event()
+    def _require_active_http() -> ActiveWorkspace:
+        try:
+            return workspace.require_active()
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        resolved_db.init_schema()
-        orphaned_events = resolved_db.recover_orphaned_runs()
-        if orphaned_events:
-            resolved_broadcaster.publish_many(orphaned_events)
+        workspace.recover_active_orphans()
         async with mcp.session_manager.run():
             try:
                 yield
             finally:
                 shutdown_event.set()
-                await resolved_runner.shutdown()
-                resolved_db.close()
+                await workspace.shutdown()
 
     app = FastAPI(title="mcp-kanban", version="0.1.0", lifespan=lifespan)
     app.state.config = config
-    app.state.db = resolved_db
+    app.state.workspace = workspace
     app.state.broadcaster = resolved_broadcaster
-    app.state.runner = resolved_runner
     app.state.mcp = mcp
     app.state.shutdown_event = shutdown_event
+    initial_active = workspace.active
+    app.state.db = initial_active.db if initial_active is not None else None
+    app.state.runner = initial_active.runner if initial_active is not None else None
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
@@ -180,11 +315,65 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/api/repo")
+    async def api_get_repo() -> dict[str, object]:
+        active_repo = workspace.active_repo
+        return {
+            "active_repo": str(active_repo) if active_repo is not None else None,
+            "known_repos": workspace.list_known_repos(),
+        }
+
+    @app.post("/api/repo")
+    async def api_set_repo(payload: SetRepoRequest) -> dict[str, object]:
+        try:
+            result = workspace.set_repo(
+                payload.repo_path,
+                keep_existing=payload.keep_existing,
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        active = workspace.active
+        app.state.db = active.db if active is not None else None
+        app.state.runner = active.runner if active is not None else None
+        return result
+
+    @app.delete("/api/tasks/{task_id}")
+    async def api_delete_task(task_id: str) -> dict[str, object]:
+        _require_active_http()
+        try:
+            return workspace.delete_task(task_id, source="human")
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/board/clear")
+    async def api_clear_board(
+        payload: ClearBoardRequest | None = Body(default=None),
+    ) -> dict[str, object]:
+        _require_active_http()
+        include_done = payload.include_done if payload is not None else False
+        reason = payload.reason if payload is not None else ""
+        try:
+            return workspace.clear_board(
+                include_done=include_done,
+                source="human",
+                reason=reason,
+            )
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.get("/api/board")
     async def api_board(
         recent_events_limit: int = Query(default=50, ge=0, le=500),
     ) -> dict[str, object]:
-        snapshot = resolved_db.get_board_snapshot(
+        active = workspace.active
+        if active is None:
+            return BoardSnapshot().model_dump(mode="json")
+        snapshot = active.db.get_board_snapshot(
             recent_events_limit=recent_events_limit,
         )
         return snapshot.model_dump(mode="json")
@@ -205,9 +394,12 @@ def create_app(
                 replay_after_id = None
 
         def _replay_snapshot(after_id: int) -> tuple[list[Event], int]:
-            latest = resolved_db.list_events(limit=1)
+            active = workspace.active
+            if active is None:
+                return [], 0
+            latest = active.db.list_events(limit=1)
             max_db_id = latest[-1].id if latest else 0
-            events = resolved_db.list_events_after(after_id)
+            events = active.db.list_events_after(after_id)
             if events and events[-1].id > max_db_id:
                 max_db_id = events[-1].id
             return events, max_db_id
@@ -247,6 +439,10 @@ def create_app(
                             ev = queue_task.result()
                             queue_task = None
                             last_activity = asyncio.get_running_loop().time()
+                            if ev.event_type == "REPO_SWITCHED":
+                                replayed_max_id = 0
+                                yield _format_sse_event(ev)
+                                continue
                             if ev.id <= replayed_max_id:
                                 continue
                             replayed_max_id = max(replayed_max_id, ev.id)
@@ -276,7 +472,8 @@ def create_app(
 
     @app.get("/api/diff")
     async def api_diff() -> dict[str, object]:
-        result = await async_get_diff(config.repo, max_bytes=MAX_DIFF_BYTES)
+        active = _require_active_http()
+        result = await async_get_diff(active.repo, max_bytes=MAX_DIFF_BYTES)
         return {
             **result,
             "diff": config.redactor.redact(str(result.get("diff", ""))),
@@ -284,12 +481,13 @@ def create_app(
 
     @app.get("/api/runs/{run_id}/log")
     async def api_run_log(run_id: str) -> dict[str, object]:
+        active = _require_active_http()
         try:
-            run = resolved_db.get_run(run_id)
+            run = active.db.get_run(run_id)
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-        log_path = _resolve_run_log_path(config, run.id, run.log_path)
+        log_path = _resolve_run_log_path(active.logs_dir, run.id, run.log_path)
         if not log_path.is_file():
             if run.status == RunStatus.RUNNING:
                 return {"run_id": run.id, "content": "", "truncated": False}
@@ -315,9 +513,10 @@ def create_app(
         run_id: str,
         payload: CancelRunRequest | None = Body(default=None),
     ) -> dict[str, object]:
+        active = _require_active_http()
         reason = payload.reason if payload is not None else ""
         try:
-            task, run = await resolved_runner.cancel_run(run_id, reason=reason)
+            task, run = await active.runner.cancel_run(run_id, reason=reason)
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ConflictError, InvalidTransitionError) as exc:
@@ -332,6 +531,7 @@ def create_app(
 
     @app.post("/api/human-note", status_code=201)
     async def api_human_note(payload: HumanNoteRequest) -> JSONResponse:
+        active = _require_active_http()
         raw_message = (
             payload.message
             if payload.message is not None
@@ -350,7 +550,7 @@ def create_app(
             else None
         )
         try:
-            event = resolved_db.add_human_note_tx(
+            event = active.db.add_human_note_tx(
                 message=clean_message,
                 task_id=clean_task_id,
             )

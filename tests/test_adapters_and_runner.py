@@ -144,7 +144,7 @@ class TestAdapters:
         runtime_dir = tmp_path / "runtime_opencode"
 
         inv = build_invocation(agent, "write docs", secret, runtime_dir)
-        assert inv.argv[1:4] == ["run", "-m", "test-doc"]
+        assert inv.argv[1:6] == ["run", "--standalone", "--auto", "-m", "test-doc"]
         assert inv.argv[-1] == "write docs"
         assert inv.env["OPENAI_API_KEY"] == secret
         assert inv.env["OPENAI_BASE_URL"] == "https://openai.example.test/v1"

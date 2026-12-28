@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import signal
 import socket
 import subprocess
 import time
@@ -16,12 +17,14 @@ from typing import Any
 import httpx
 import pytest
 import uvicorn
+from mcp.client.session import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 
 from mcp_kanban.config import REDACTED_PLACEHOLDER
 from mcp_kanban.db import Database
 from mcp_kanban.events import EventBroadcaster
 from mcp_kanban.runner import RunManager
-from mcp_kanban.web import create_app
+from mcp_kanban.web import create_app, create_uvicorn_server
 
 
 def _find_free_port() -> int:
@@ -151,6 +154,8 @@ class TestWebDashboardAndBoard:
                 assert "/api/stream" in html
                 assert "/api/human-note" in html
                 assert "/api/diff" in html
+                assert "/api/board/clear" in html
+                assert "/api/tasks/" in html
                 assert "review_feedback" in html
                 assert "<details" in html
                 assert "/log" in html
@@ -410,6 +415,122 @@ class TestSSEStreamingAndReplay:
                 serve_task.cancel()
                 await asyncio.gather(serve_task, return_exceptions=True)
 
+    async def test_single_sigint_closes_active_sse_and_mcp_connections_promptly(
+        self, make_config
+    ) -> None:
+        """Real Ctrl+C (SIGINT) without manually setting shutdown_event must exit promptly."""
+        cfg = make_config()
+        db = Database(cfg.db_path)
+        broadcaster = EventBroadcaster()
+        app = create_app(cfg, db=db, broadcaster=broadcaster)
+
+        port = _find_free_port()
+        server = create_uvicorn_server(
+            app,
+            host="127.0.0.1",
+            port=port,
+            log_level="warning",
+            timeout_graceful_shutdown=3,
+        )
+        serve_task = asyncio.create_task(server._serve())
+
+        try:
+            deadline = time.monotonic() + 10.0
+            while not server.started:
+                if serve_task.done():
+                    raise RuntimeError(f"uvicorn failed to start: {serve_task.exception()}")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Timed out waiting for uvicorn startup")
+                await asyncio.sleep(0.02)
+
+            base_url = f"http://127.0.0.1:{port}"
+            async with (
+                httpx.AsyncClient(base_url=base_url) as sse_client,
+                streamable_http_client(f"{base_url}/mcp") as (read_stream, write_stream),
+            ):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    await session.call_tool("list_agents", {})
+
+                    async with sse_client.stream("GET", "/api/stream") as resp:
+                        assert resp.status_code == 200
+                        sub_deadline = time.monotonic() + 5.0
+                        while broadcaster.subscriber_count < 1:
+                            if time.monotonic() > sub_deadline:
+                                raise TimeoutError("SSE subscriber did not register")
+                            await asyncio.sleep(0.02)
+
+                        # Simulate single Ctrl+C (SIGINT) directly — do NOT set shutdown_event manually
+                        start_shutdown = time.monotonic()
+                        server.handle_exit(signal.SIGINT, None)
+                        await asyncio.wait_for(serve_task, timeout=4.0)
+                        elapsed = time.monotonic() - start_shutdown
+                        assert elapsed < 3.5
+
+                        async for _ in resp.aiter_lines():
+                            pass
+        finally:
+            if not serve_task.done():
+                server.force_exit = True
+                server.should_exit = True
+                serve_task.cancel()
+                await asyncio.gather(serve_task, return_exceptions=True)
+
+    async def test_second_sigint_aborts_lingering_tcp_connection_without_hanging(
+        self, make_config
+    ) -> None:
+        """2nd Ctrl+C (force_exit) must abort lingering client sockets so wait_closed() never hangs."""
+        cfg = make_config()
+        app = create_app(cfg)
+
+        port = _find_free_port()
+        server = create_uvicorn_server(
+            app,
+            host="127.0.0.1",
+            port=port,
+            log_level="warning",
+            timeout_graceful_shutdown=30,
+        )
+        serve_task = asyncio.create_task(server._serve())
+        lingering_sock: socket.socket | None = None
+
+        try:
+            deadline = time.monotonic() + 10.0
+            while not server.started:
+                if serve_task.done():
+                    raise RuntimeError(f"uvicorn failed to start: {serve_task.exception()}")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Timed out waiting for uvicorn startup")
+                await asyncio.sleep(0.02)
+
+            # Open a raw TCP client sending an incomplete HTTP request that never closes
+            lingering_sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+            lingering_sock.sendall(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9999\r\n\r\n")
+            conn_deadline = time.monotonic() + 5.0
+            while not server.server_state.connections:
+                if time.monotonic() > conn_deadline:
+                    raise TimeoutError("Raw TCP connection did not register")
+                await asyncio.sleep(0.02)
+
+            start_shutdown = time.monotonic()
+            server.handle_exit(signal.SIGINT, None)
+            await asyncio.sleep(0.15)
+            server.handle_exit(signal.SIGINT, None)
+            await asyncio.wait_for(serve_task, timeout=2.0)
+            elapsed = time.monotonic() - start_shutdown
+            assert elapsed < 2.0
+        finally:
+            if lingering_sock is not None:
+                try:
+                    lingering_sock.close()
+                except OSError:
+                    pass
+            if not serve_task.done():
+                server.force_exit = True
+                server.should_exit = True
+                serve_task.cancel()
+                await asyncio.gather(serve_task, return_exceptions=True)
+
 
 class TestDiffLogCancelAndHumanNoteAPIs:
     async def test_api_diff_returns_live_diff_and_enforces_truncation(
@@ -574,6 +695,149 @@ class TestDiffLogCancelAndHumanNoteAPIs:
 
                 cancel_again = await client.post(f"/api/runs/{run.id}/cancel")
                 assert cancel_again.status_code == 409
+
+    async def test_api_repo_switching_and_sse_event_id_reset(
+        self, make_config, tmp_path: Path
+    ) -> None:
+        def _init_repo(path: Path) -> Path:
+            path.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "-C", str(path), "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(path), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+            (path / "README.md").write_text(f"# {path.name}\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(path), "add", "README.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(path), "commit", "-m", "init"], check=True, capture_output=True)
+            return path
+
+        repo_a = _init_repo(tmp_path / "web_repo_a")
+        repo_b = _init_repo(tmp_path / "web_repo_b")
+
+        cfg = make_config(omit_repo=True)
+        broadcaster = EventBroadcaster()
+        app = create_app(cfg, broadcaster=broadcaster)
+
+        async with _running_server(app) as base_url:
+            async with (
+                httpx.AsyncClient(base_url=base_url) as sse_client,
+                httpx.AsyncClient(base_url=base_url) as api_client,
+            ):
+                # Before selecting a repo
+                repo_resp = await api_client.get("/api/repo")
+                assert repo_resp.status_code == 200
+                assert repo_resp.json()["active_repo"] is None
+
+                board_resp = await api_client.get("/api/board")
+                assert board_resp.status_code == 200
+                assert board_resp.json()["tasks"] == []
+
+                assert (await api_client.get("/api/diff")).status_code == 409
+                assert (
+                    await api_client.post("/api/human-note", json={"message": "No repo"})
+                ).status_code == 409
+
+                # Open SSE stream before switching repos
+                gen = _iter_sse_events(sse_client)
+                collect_task = asyncio.create_task(_collect_n_events(gen, 5))
+                deadline = time.monotonic() + 5.0
+                while broadcaster.subscriber_count < 1:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("SSE subscriber did not connect")
+                    await asyncio.sleep(0.02)
+
+                # Switch to repo_a and emit 2 events (ids 1 and 2)
+                sw_a = await api_client.post("/api/repo", json={"repo_path": str(repo_a)})
+                assert sw_a.status_code == 200
+                assert (await api_client.post("/api/human-note", json={"message": "A1"})).status_code == 201
+                assert (await api_client.post("/api/human-note", json={"message": "A2"})).status_code == 201
+
+                # Switch to repo_b and emit 1 event (id 1 in repo_b's fresh SQLite DB!)
+                sw_b = await api_client.post("/api/repo", json={"repo_path": str(repo_b)})
+                assert sw_b.status_code == 200
+                assert (await api_client.post("/api/human-note", json={"message": "B1"})).status_code == 201
+
+                events = await collect_task
+                await gen.aclose()
+
+                assert [e["event"] for e in events] == [
+                    "REPO_SWITCHED",
+                    "HUMAN_NOTE",
+                    "HUMAN_NOTE",
+                    "REPO_SWITCHED",
+                    "HUMAN_NOTE",
+                ]
+                assert events[4]["id"] == 1
+                assert events[4]["data"]["summary"] == "B1"
+
+                # Both repos appear in GET /api/repo known_repos
+                repo_after = (await api_client.get("/api/repo")).json()
+                assert repo_after["active_repo"] == str(repo_b.resolve())
+                known_paths = {item["repo"] for item in repo_after["known_repos"]}
+                assert known_paths == {str(repo_a.resolve()), str(repo_b.resolve())}
+
+    async def test_api_delete_task_and_clear_board_endpoints(
+        self, make_config, mock_cli_script
+    ) -> None:
+        fast_cmd = mock_cli_script(
+            "print('[PROGRESS] done', flush=True)\n",
+            name="web_clear_fast",
+        )
+        cfg = make_config(
+            agents={
+                "w-ro": {
+                    "adapter": "opencode",
+                    "role": "worker",
+                    "allowed_lanes": ["readonly"],
+                    "auth_mode": "subscription",
+                    "command": fast_cmd,
+                }
+            }
+        )
+        db = Database(cfg.db_path)
+        broadcaster = EventBroadcaster()
+        runner = RunManager(cfg, db, broadcaster)
+        app = create_app(cfg, db=db, broadcaster=broadcaster, runner=runner)
+
+        t_todo_1, _ = db.create_task("Stale 1", "Desc", lane="code")
+        t_todo_2, _ = db.create_task("Stale 2", "Desc", lane="doc")
+        t_done, _ = db.create_task("Done task", "Desc", lane="readonly")
+        run_done = await runner.start_worker(t_done.id, "w-ro")
+        await runner.wait_runs([run_done.id], timeout_seconds=10.0)
+
+        async with _running_server(app) as base_url:
+            async with httpx.AsyncClient(base_url=base_url) as client:
+                # Delete single task
+                del_resp = await client.delete(f"/api/tasks/{t_todo_1.id}")
+                assert del_resp.status_code == 200
+                assert del_resp.json()["deleted"] is True
+
+                # Deleting unknown task -> 404
+                assert (await client.delete("/api/tasks/task_missing")).status_code == 404
+
+                # Clear unfinished (default include_done=False) -> removes Stale 2, preserves Done task
+                clear_unfinished = await client.post(
+                    "/api/board/clear",
+                    json={"include_done": False},
+                )
+                assert clear_unfinished.status_code == 200
+                assert clear_unfinished.json()["deleted_count"] == 1
+                assert clear_unfinished.json()["remaining_task_count"] == 1
+
+                board_mid = (await client.get("/api/board")).json()
+                assert [t["id"] for t in board_mid["tasks"]] == [t_done.id]
+
+                # Clear all (include_done=True) -> removes Done task and clears old events
+                clear_all = await client.post(
+                    "/api/board/clear",
+                    json={"include_done": True},
+                )
+                assert clear_all.status_code == 200
+                assert clear_all.json()["deleted_count"] == 1
+                assert clear_all.json()["remaining_task_count"] == 0
+
+                board_end = (await client.get("/api/board")).json()
+                assert board_end["tasks"] == []
+                assert len(board_end["recent_events"]) == 1
+                assert board_end["recent_events"][0]["event_type"] == "BOARD_CLEARED"
 
 
 class TestPackagingAndRepoHygiene:

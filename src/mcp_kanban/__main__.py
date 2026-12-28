@@ -6,11 +6,9 @@ import argparse
 import sys
 from collections.abc import Sequence
 
-import uvicorn
-
 from mcp_kanban.config import load_config
 from mcp_kanban.models import ConfigError
-from mcp_kanban.web import create_app
+from mcp_kanban.web import create_app, create_uvicorn_server
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -31,7 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--repo",
         default=None,
-        help="Override target Git repository path from agents.yaml.",
+        help="Optional initial target Git repository path (can also be set/switched at runtime via set_repo).",
     )
     parser.add_argument(
         "--host",
@@ -68,12 +66,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     app = create_app(config=config, host=args.host)
-    uvicorn.run(
+    server = create_uvicorn_server(
         app,
         host=args.host,
         port=args.port,
         log_level=args.log_level,
     )
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
     return 0
 
 

@@ -939,6 +939,122 @@ class Database:
                 )
         return events
 
+    def delete_task_tx(
+        self,
+        task_id: str,
+        *,
+        source: str = "system",
+    ) -> tuple[Task, list[str], Event]:
+        """Delete a single non-running task and its historical runs in one transaction."""
+        with self.write_tx() as conn:
+            task = self._get_task_in_conn(conn, task_id)
+            running = conn.execute(
+                "SELECT id FROM runs WHERE task_id = ? AND status = 'RUNNING' LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if running is not None:
+                raise ConflictError(
+                    f"Cannot delete task '{task_id}' while run '{running['id']}' is RUNNING. "
+                    "Cancel the active run first."
+                )
+
+            run_rows = conn.execute(
+                "SELECT id, log_path FROM runs WHERE task_id = ?",
+                (task_id,),
+            ).fetchall()
+            log_paths = [
+                str(r["log_path"] or f".board/logs/{r['id']}.log")
+                for r in run_rows
+            ]
+
+            conn.execute("DELETE FROM runs WHERE task_id = ?", (task_id,))
+            conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+
+            event = self._insert_event(
+                conn,
+                task_id=task.id,
+                run_id=None,
+                source=source,
+                event_type="TASK_DELETED",
+                summary=f"Deleted {task.status.value} task '{task.title}'",
+            )
+            return task, log_paths, event
+
+    def clear_tasks_tx(
+        self,
+        *,
+        include_done: bool = False,
+        source: str = "system",
+        reason: str = "",
+    ) -> tuple[int, list[str], Event | None]:
+        """Clear unfinished tasks (default) or all tasks & event history when include_done=True."""
+        with self.write_tx() as conn:
+            running = conn.execute(
+                "SELECT id FROM runs WHERE status = 'RUNNING' LIMIT 1"
+            ).fetchone()
+            if running is not None:
+                raise ConflictError(
+                    f"Cannot clear board while run '{running['id']}' is RUNNING. "
+                    "Wait for or cancel active runs first."
+                )
+
+            if include_done:
+                task_rows = conn.execute("SELECT id FROM tasks").fetchall()
+            else:
+                task_rows = conn.execute(
+                    "SELECT id FROM tasks WHERE status != 'DONE'"
+                ).fetchall()
+
+            target_ids = [str(r["id"]) for r in task_rows]
+            log_paths: list[str] = []
+
+            if target_ids:
+                placeholders = ",".join("?" for _ in target_ids)
+                run_rows = conn.execute(
+                    f"SELECT id, log_path FROM runs WHERE task_id IN ({placeholders})",
+                    target_ids,
+                ).fetchall()
+                log_paths = [
+                    str(r["log_path"] or f".board/logs/{r['id']}.log")
+                    for r in run_rows
+                ]
+                conn.execute(
+                    f"DELETE FROM runs WHERE task_id IN ({placeholders})",
+                    target_ids,
+                )
+                conn.execute(
+                    f"DELETE FROM tasks WHERE id IN ({placeholders})",
+                    target_ids,
+                )
+
+            deleted_events = 0
+            if include_done:
+                cursor = conn.execute("DELETE FROM events")
+                deleted_events = max(0, cursor.rowcount)
+
+            deleted_count = len(target_ids)
+            if deleted_count == 0 and deleted_events == 0:
+                return 0, log_paths, None
+
+            scope_label = "all tasks and history" if include_done else "unfinished task(s)"
+            base_summary = (
+                f"Cleared {deleted_count} {scope_label}"
+                if deleted_count > 0 or not include_done
+                else "Cleared board history"
+            )
+            clean_reason = reason.strip()
+            summary = f"{base_summary}: {clean_reason}" if clean_reason else base_summary
+
+            event = self._insert_event(
+                conn,
+                task_id=None,
+                run_id=None,
+                source=source,
+                event_type="BOARD_CLEARED",
+                summary=summary,
+            )
+            return deleted_count, log_paths, event
+
     def consume_unread_human_notes(self) -> list[Event]:
         """Atomically fetch unread HUMAN_NOTE rows and advance PRAGMA user_version."""
         with self.write_tx() as conn:

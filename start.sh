@@ -29,7 +29,7 @@ if ! command -v git >/dev/null 2>&1; then
 fi
 
 # --- Defaults (can be overridden by env vars or CLI flags) ---
-HOST="${MCP_KANBAN_HOST:-127.0.0.1}"
+HOST="${MCP_KANBAN_HOST:-0.0.0.0}"
 PORT="${MCP_KANBAN_PORT:-8765}"
 CONFIG_PATH="${MCP_KANBAN_CONFIG:-agents.yaml}"
 ENV_PATH="${MCP_KANBAN_ENV:-.env}"
@@ -94,7 +94,7 @@ if [[ "$HAS_CUSTOM_CONFIG" -eq 0 && ! -f "$CONFIG_PATH" ]]; then
         echo "[mcp-kanban] Created '$ENV_PATH' from .env.example."
     fi
     echo
-    echo "[mcp-kanban] Please edit '$CONFIG_PATH' (set your target Git repo and agent profiles)"
+    echo "[mcp-kanban] Please edit '$CONFIG_PATH' (configure your agent profiles; repo is optional)"
     echo "             and '$ENV_PATH' (set API keys if not using auth_mode: subscription),"
     echo "             then run ./start.sh again."
     exit 2
@@ -122,9 +122,19 @@ if [[ -n "$REPO_OVERRIDE" ]]; then
 fi
 
 echo "============================================================"
-echo "  mcp-kanban Server"
-echo "  Web Dashboard : http://${DISPLAY_HOST}:${DISPLAY_PORT}/"
-echo "  MCP Endpoint  : http://${DISPLAY_HOST}:${DISPLAY_PORT}/mcp"
+echo "  mcp-kanban Server (bind: ${DISPLAY_HOST}:${DISPLAY_PORT})"
+if [[ "$DISPLAY_HOST" == "0.0.0.0" || "$DISPLAY_HOST" == "::" ]]; then
+    LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    echo "  Web Dashboard : http://127.0.0.1:${DISPLAY_PORT}/"
+    echo "  MCP Endpoint  : http://127.0.0.1:${DISPLAY_PORT}/mcp"
+    if [[ -n "$LAN_IP" ]]; then
+        echo "  LAN Dashboard : http://${LAN_IP}:${DISPLAY_PORT}/"
+        echo "  LAN MCP       : http://${LAN_IP}:${DISPLAY_PORT}/mcp"
+    fi
+else
+    echo "  Web Dashboard : http://${DISPLAY_HOST}:${DISPLAY_PORT}/"
+    echo "  MCP Endpoint  : http://${DISPLAY_HOST}:${DISPLAY_PORT}/mcp"
+fi
 echo "  Press Ctrl+C to stop"
 echo "============================================================"
 

@@ -36,7 +36,7 @@ cp examples/agents.example.yaml agents.yaml
 cp .env.example .env
 ```
 
-Edit `agents.yaml` to point `repo` at your target Git repository and adjust your agent profiles, then fill in your API keys in `.env`.
+Edit `agents.yaml` to adjust your agent profiles (setting `repo` is optional — the Coordinator can dynamically select/switch the target Git repository at runtime via `set_repo`), then fill in your API keys in `.env`.
 
 ### 3. Start the server
 
@@ -48,7 +48,7 @@ CLI options:
 
 - `--config`: Path to `agents.yaml` (default: `agents.yaml`)
 - `--env`: Path to `.env` (auto-discovered near `--config` or cwd if omitted)
-- `--repo`: Override `repo` from `agents.yaml`
+- `--repo`: Optional initial target Git repository path (can also be set/switched at runtime via `set_repo`)
 - `--host`: Bind host (default: `127.0.0.1`)
 - `--port`: Bind port (default: `8765`)
 - `--log-level`: Uvicorn log level (default: `info`)
@@ -80,13 +80,16 @@ Example JSON configuration:
 
 | Tool | Description |
 | :--- | :--- |
-| `list_agents()` | Returns public agent metadata (`name`, `adapter`, `role`, `allowed_lanes`, `model`, `description`). Never exposes secrets. |
+| `set_repo(repo_path, keep_existing=False)` | Selects or switches the active target Git repository (refused while runs are active). On first entry or repo switch, clears unfinished leftover tasks (`TODO`/`IN_PROGRESS`/`REVIEW`/`FAILED`) while keeping `DONE` history unless `keep_existing=True`; repeated calls on the same active repo never clear tasks. |
+| `list_agents()` | Returns the active repository and public agent metadata (`name`, `adapter`, `role`, `allowed_lanes`, `model`, `description`). Never exposes secrets. |
 | `create_task(title, description, acceptance_criteria="", lane="code")` | Creates a task in `TODO` (`lane`: `code`, `doc`, or `readonly`). |
+| `delete_task(task_id)` | Deletes a single non-running task (and its run records), releasing any `REVIEW` lane lock. |
+| `clear_board(include_done=False)` | Clears unfinished tasks by default (`TODO`/`IN_PROGRESS`/`REVIEW`/`FAILED`), or all tasks and event history when `include_done=True`. Refused while runs are active. |
 | `dispatch_worker(task_id, agent_name, extra_instruction="")` | Acquires the lane lock in SQLite and starts a Worker subprocess asynchronously (injecting any prior `review_feedback`). |
 | `dispatch_verifier(task_id, agent_name, extra_instruction="")` | Starts an independent Verifier subprocess for a `REVIEW` task while holding its lane lock. |
 | `wait_runs(run_ids=None, timeout_seconds=30.0)` | Short-poll wait returning on the first finished run or timeout, along with any unread `HUMAN_NOTE` messages. |
 | `cancel_run(run_id, reason="")` | Terminates a running subprocess tree and restores task status (`TODO` for workers, `REVIEW` for verifiers). |
-| `read_board(recent_events_limit=20)` | Returns tasks, active runs, recent events, and unread `HUMAN_NOTE` messages. |
+| `read_board(recent_events_limit=20)` | Returns active repo, tasks, active runs, recent events, and unread `HUMAN_NOTE` messages. |
 
 ## CLI Adapters & Secret Isolation
 
@@ -114,4 +117,4 @@ Run the automated test suite with:
 uv run pytest -v
 ```
 
-Runtime state (`kanban.db`, `logs/`, `runtime/`) is stored in `.board/` (ignored by git) rather than polluting the target repository's working tree.
+Runtime state (`kanban.db`, `logs/`, `runtime/`, `meta.json`) is stored per repository under `.board/repos/<repo-slug>/` (ignored by git) rather than polluting target repositories' working trees.

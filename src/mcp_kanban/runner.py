@@ -131,15 +131,36 @@ class RunManager:
         config: AppConfig,
         db: Database,
         broadcaster: EventBroadcaster,
+        *,
+        repo: Path | None = None,
+        board_dir: Path | None = None,
+        shutdown_event: asyncio.Event | None = None,
     ) -> None:
+        resolved_repo = repo if repo is not None else config.repo
+        if resolved_repo is None:
+            raise ValidationError("RunManager requires a target repository path")
+        resolved_board_dir = (
+            Path(board_dir).resolve() if board_dir is not None else config.board_dir
+        )
+        assert resolved_board_dir is not None
+
         self.config = config
         self.db = db
         self.broadcaster = broadcaster
+        self.repo = Path(resolved_repo).resolve()
+        self.board_dir = resolved_board_dir
+        self.logs_dir = self.board_dir / "logs"
+        self.runtime_dir = self.board_dir / "runtime"
+        self.shutdown_event = shutdown_event
         self.active_tasks: dict[str, asyncio.Task[None]] = {}
         self.active_procs: dict[str, asyncio.subprocess.Process] = {}
         self.run_done_events: dict[str, asyncio.Event] = {}
         self.cancel_reasons: dict[str, str] = {}
         self.latest_progress: dict[str, str] = {}
+
+    def has_active_runs(self) -> bool:
+        """Return True if any worker or verifier subprocess task is currently active."""
+        return bool(self.active_tasks or self.active_procs)
 
     async def start_worker(
         self,
@@ -245,11 +266,11 @@ class RunManager:
             if run.id in self.cancel_reasons:
                 return
 
-            before_snapshot = await async_snapshot_worktree(self.config.repo)
+            before_snapshot = await async_snapshot_worktree(self.repo)
             if run.id in self.cancel_reasons:
                 return
 
-            runtime_dir = self.config.runtime_dir / run.id
+            runtime_dir = self.runtime_dir / run.id
             invocation = build_invocation(
                 agent=agent,
                 prompt=prompt,
@@ -258,8 +279,8 @@ class RunManager:
             )
             cleanup_paths = list(invocation.cleanup_paths)
 
-            self.config.logs_dir.mkdir(parents=True, exist_ok=True)
-            log_file_path = self.config.logs_dir / f"{run.id}.log"
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+            log_file_path = self.logs_dir / f"{run.id}.log"
             log_fp = log_file_path.open("a", encoding="utf-8")
 
             if run.id in self.cancel_reasons:
@@ -270,7 +291,7 @@ class RunManager:
             )
             proc = await asyncio.create_subprocess_exec(
                 *invocation.argv,
-                cwd=str(self.config.repo),
+                cwd=str(self.repo),
                 env=invocation.env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
@@ -371,7 +392,7 @@ class RunManager:
             else:
                 try:
                     changed_files = await async_detect_changed_files(
-                        self.config.repo,
+                        self.repo,
                         before_snapshot,
                     )
                 except Exception:
@@ -481,13 +502,16 @@ class RunManager:
             }
 
         already_done = any(r.status != RunStatus.RUNNING for r in runs_initial)
-        if not already_done and clamped_timeout > 0:
+        shutting_down = self.shutdown_event is not None and self.shutdown_event.is_set()
+        if not already_done and not shutting_down and clamped_timeout > 0:
             wait_tasks: list[asyncio.Task[bool]] = []
             for rid in target_ids:
                 ev = self.run_done_events.get(rid)
                 if ev is not None:
                     wait_tasks.append(asyncio.create_task(ev.wait()))
             if wait_tasks:
+                if self.shutdown_event is not None:
+                    wait_tasks.append(asyncio.create_task(self.shutdown_event.wait()))
                 try:
                     await asyncio.wait(
                         wait_tasks,

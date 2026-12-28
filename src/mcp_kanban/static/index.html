@@ -82,6 +82,63 @@
       font-family: var(--mono);
     }
 
+    .repo-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.78rem;
+      color: var(--text);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 3px 10px;
+      border-radius: 999px;
+      max-width: 420px;
+    }
+
+    .repo-bar.unset {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-fg);
+    }
+
+    .repo-bar select {
+      background: transparent;
+      border: none;
+      color: inherit;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      max-width: 300px;
+      outline: none;
+      cursor: pointer;
+    }
+
+    .repo-bar select option {
+      background: var(--surface);
+      color: var(--text);
+    }
+
+    .repo-label {
+      font-family: var(--mono);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .no-repo-banner {
+      display: none;
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn-fg);
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 0.84rem;
+      line-height: 1.45;
+    }
+
+    .no-repo-banner.visible {
+      display: block;
+    }
+
     .header-meta {
       display: flex;
       align-items: center;
@@ -668,6 +725,68 @@
       font-size: 0.76rem;
     }
 
+    .drawer-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.7);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 60;
+    }
+
+    .modal-backdrop.open {
+      display: flex;
+    }
+
+    .modal-card {
+      width: min(440px, 100%);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+    }
+
+    .modal-card h2 {
+      margin: 0;
+      font-size: 1rem;
+    }
+
+    .modal-card p {
+      margin: 0;
+      font-size: 0.84rem;
+      line-height: 1.5;
+      color: var(--text-muted);
+    }
+
+    .modal-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .modal-actions button {
+      width: 100%;
+      padding: 8px 12px;
+    }
+
     @media (max-width: 1100px) {
       body {
         height: auto;
@@ -698,6 +817,10 @@
     <div class="brand">
       <h1>mcp-kanban</h1>
       <span class="brand-tag">/mcp + SSE</span>
+      <div id="repoBar" class="repo-bar unset" title="No active repository selected">
+        <span id="repoLabel" class="repo-label">No repo selected</span>
+        <select id="repoSelect" style="display: none;" aria-label="Switch repository"></select>
+      </div>
     </div>
     <div class="header-meta">
       <button id="failedBadge" class="failed-badge" type="button"></button>
@@ -705,12 +828,17 @@
         <span class="sse-dot"></span>
         <span id="sseStatusText">Connecting...</span>
       </div>
+      <button id="clearBoardBtn" class="danger" type="button" disabled>Clear</button>
       <button id="refreshBoardBtn" type="button">Refresh</button>
     </div>
   </header>
 
   <main>
     <section class="board-area" aria-label="Kanban Board">
+      <div id="noRepoBanner" class="no-repo-banner">
+        No active Git repository selected yet. The Coordinator will call <code>set_repo(repo_path)</code> when starting work in a repository.
+      </div>
+
       <div id="failedStrip" class="failed-strip">
         <div class="failed-strip-header">Failed Tasks</div>
         <div id="failedStripItems" class="failed-strip-items"></div>
@@ -775,7 +903,10 @@
     <div class="drawer">
       <div class="drawer-header">
         <h2 id="drawerTitle">Task Details</h2>
-        <button id="closeDrawerBtn" type="button">Close</button>
+        <div class="drawer-actions">
+          <button id="deleteTaskBtn" class="danger" type="button">Delete Task</button>
+          <button id="closeDrawerBtn" type="button">Close</button>
+        </div>
       </div>
       <div class="drawer-body">
         <div class="meta-grid" id="drawerMeta"></div>
@@ -815,12 +946,27 @@
     </div>
   </div>
 
+  <div id="clearModalBackdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="clearModalTitle">
+    <div class="modal-card">
+      <h2 id="clearModalTitle">Clear Kanban Board</h2>
+      <p>Choose what to remove from the current repository board. Active running tasks must be canceled first.</p>
+      <div class="modal-actions">
+        <button id="clearUnfinishedBtn" class="primary" type="button">Clear Unfinished (TODO / REVIEW / FAILED — Keep DONE)</button>
+        <button id="clearAllBtn" class="danger" type="button">Clear All (Include DONE &amp; Event History)</button>
+        <button id="cancelClearBtn" type="button">Cancel</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     (() => {
       "use strict";
 
       const COLUMNS = ["TODO", "IN_PROGRESS", "REVIEW", "DONE"];
       const state = {
+        repoInitialized: false,
+        activeRepo: null,
+        knownRepos: [],
         tasks: [],
         activeRuns: [],
         recentRuns: [],
@@ -832,8 +978,17 @@
       };
 
       const el = {
+        repoBar: document.getElementById("repoBar"),
+        repoLabel: document.getElementById("repoLabel"),
+        repoSelect: document.getElementById("repoSelect"),
+        noRepoBanner: document.getElementById("noRepoBanner"),
         sseStatus: document.getElementById("sseStatus"),
         sseStatusText: document.getElementById("sseStatusText"),
+        clearBoardBtn: document.getElementById("clearBoardBtn"),
+        clearModalBackdrop: document.getElementById("clearModalBackdrop"),
+        clearUnfinishedBtn: document.getElementById("clearUnfinishedBtn"),
+        clearAllBtn: document.getElementById("clearAllBtn"),
+        cancelClearBtn: document.getElementById("cancelClearBtn"),
         refreshBoardBtn: document.getElementById("refreshBoardBtn"),
         failedBadge: document.getElementById("failedBadge"),
         failedStrip: document.getElementById("failedStrip"),
@@ -845,6 +1000,7 @@
         noteMessage: document.getElementById("noteMessage"),
         noteFeedback: document.getElementById("noteFeedback"),
         drawerBackdrop: document.getElementById("drawerBackdrop"),
+        deleteTaskBtn: document.getElementById("deleteTaskBtn"),
         closeDrawerBtn: document.getElementById("closeDrawerBtn"),
         drawerTitle: document.getElementById("drawerTitle"),
         drawerMeta: document.getElementById("drawerMeta"),
@@ -1069,6 +1225,151 @@
         }
       }
 
+      function renderRepoHeader() {
+        const active = state.activeRepo;
+        const known = state.knownRepos || [];
+        if (active) {
+          el.repoBar.classList.remove("unset");
+          el.repoBar.title = active;
+          el.noRepoBanner.classList.remove("visible");
+          el.clearBoardBtn.disabled = false;
+        } else {
+          el.repoBar.classList.add("unset");
+          el.repoBar.title = "No active repository selected";
+          el.noRepoBanner.classList.add("visible");
+          el.clearBoardBtn.disabled = true;
+        }
+
+        if (known.length > 1 || (known.length === 1 && !active)) {
+          el.repoLabel.style.display = "none";
+          el.repoSelect.style.display = "inline-block";
+          el.repoSelect.innerHTML = "";
+          if (!active) {
+            const placeholder = document.createElement("option");
+            placeholder.value = "";
+            placeholder.textContent = "No repo selected";
+            el.repoSelect.appendChild(placeholder);
+          }
+          for (const item of known) {
+            const opt = document.createElement("option");
+            opt.value = item.repo;
+            opt.textContent = `repo: ${item.name}`;
+            opt.title = item.repo;
+            el.repoSelect.appendChild(opt);
+          }
+          el.repoSelect.value = active || "";
+        } else {
+          el.repoSelect.style.display = "none";
+          el.repoLabel.style.display = "inline";
+          if (active) {
+            const parts = active.split(/[\\/]/).filter(Boolean);
+            el.repoLabel.textContent = `repo: ${parts[parts.length - 1] || active}`;
+          } else {
+            el.repoLabel.textContent = "No repo selected";
+          }
+        }
+      }
+
+      async function fetchRepo() {
+        try {
+          const resp = await fetch("/api/repo");
+          if (!resp.ok) return;
+          const data = await resp.json();
+          const nextRepo = data.active_repo || null;
+          const changed = state.repoInitialized && state.activeRepo !== nextRepo;
+          state.repoInitialized = true;
+          state.activeRepo = nextRepo;
+          state.knownRepos = data.known_repos || [];
+          renderRepoHeader();
+          if (changed) {
+            state.events = [];
+            state.seenEventIds.clear();
+            renderEvents();
+            closeDrawer();
+          }
+        } catch (_err) {
+          // Will recover via SSE or manual refresh
+        }
+      }
+
+      async function switchRepoFromUi(repoPath) {
+        if (!repoPath || repoPath === state.activeRepo) return;
+        try {
+          const resp = await fetch("/api/repo", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ repo_path: repoPath, keep_existing: true })
+          });
+          if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            alert(err.detail || `Switch repo failed (${resp.status})`);
+            renderRepoHeader();
+            return;
+          }
+          await fetchRepo();
+          await fetchBoard();
+        } catch (err) {
+          alert(`Switch repo failed: ${err.message}`);
+          renderRepoHeader();
+        }
+      }
+
+      function openClearModal() {
+        if (!state.activeRepo) return;
+        el.clearModalBackdrop.classList.add("open");
+      }
+
+      function closeClearModal() {
+        el.clearModalBackdrop.classList.remove("open");
+      }
+
+      async function clearBoardFromUi(includeDone) {
+        try {
+          const resp = await fetch("/api/board/clear", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ include_done: includeDone })
+          });
+          if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            alert(err.detail || `Clear board failed (${resp.status})`);
+            return;
+          }
+          closeClearModal();
+          closeDrawer();
+          if (includeDone) {
+            state.events = [];
+            state.seenEventIds.clear();
+            renderEvents();
+          }
+          await fetchBoard();
+        } catch (err) {
+          alert(`Clear board failed: ${err.message}`);
+        }
+      }
+
+      async function deleteSelectedTask() {
+        const taskId = state.selectedTaskId;
+        if (!taskId) return;
+        const task = state.tasks.find((t) => t.id === taskId);
+        const label = task ? task.title : taskId;
+        if (!window.confirm(`Delete task "${label}"?`)) return;
+        try {
+          const resp = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+            method: "DELETE"
+          });
+          if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            alert(err.detail || `Delete failed (${resp.status})`);
+            return;
+          }
+          closeDrawer();
+          await fetchBoard();
+        } catch (err) {
+          alert(`Delete failed: ${err.message}`);
+        }
+      }
+
       async function fetchBoard() {
         try {
           const resp = await fetch("/api/board?recent_events_limit=60");
@@ -1107,6 +1408,24 @@
         const handleSsePayload = (rawEvent) => {
           try {
             const ev = JSON.parse(rawEvent.data);
+            if (ev.event_type === "REPO_SWITCHED") {
+              state.events = [];
+              state.seenEventIds.clear();
+              renderEvents();
+              closeDrawer();
+              fetchRepo().then(fetchBoard);
+              return;
+            }
+            if (ev.event_type === "BOARD_CLEARED") {
+              closeDrawer();
+              if (ev.summary && (ev.summary.includes("all tasks") || ev.summary.includes("board history"))) {
+                state.events = [];
+                state.seenEventIds.clear();
+              }
+            }
+            if (ev.event_type === "TASK_DELETED" && ev.task_id === state.selectedTaskId) {
+              closeDrawer();
+            }
             appendEvent(ev, true);
             if (ev.event_type !== "PROGRESS") {
               scheduleBoardRefresh();
@@ -1118,7 +1437,7 @@
 
         es.onopen = () => {
           setSseStatus("connected", "Connected");
-          fetchBoard();
+          fetchRepo().then(fetchBoard);
         };
 
         es.onerror = () => {
@@ -1130,7 +1449,10 @@
         };
 
         const knownTypes = [
+          "REPO_SWITCHED",
           "TASK_CREATED",
+          "TASK_DELETED",
+          "BOARD_CLEARED",
           "RUN_STARTED",
           "PROGRESS",
           "RUN_SUCCEEDED",
@@ -1194,7 +1516,16 @@
 
       function renderDrawerTaskDetails() {
         const task = state.tasks.find((t) => t.id === state.selectedTaskId);
-        if (!task) return;
+        if (!task) {
+          closeDrawer();
+          return;
+        }
+
+        const hasActiveRun = Boolean(activeRunForTask(task.id));
+        el.deleteTaskBtn.disabled = hasActiveRun;
+        el.deleteTaskBtn.title = hasActiveRun
+          ? "Cancel active run before deleting this task"
+          : "Delete this task from the board";
 
         el.drawerTitle.textContent = task.title;
         el.drawerMeta.innerHTML = "";
@@ -1257,11 +1588,27 @@
         state.selectedTaskId = null;
       }
 
-      el.refreshBoardBtn.addEventListener("click", fetchBoard);
+      el.refreshBoardBtn.addEventListener("click", () => {
+        fetchRepo();
+        fetchBoard();
+      });
+      el.repoSelect.addEventListener("change", () => {
+        if (el.repoSelect.value) {
+          switchRepoFromUi(el.repoSelect.value);
+        }
+      });
       el.failedBadge.addEventListener("click", () => {
         const firstFailed = state.tasks.find((t) => t.status === "FAILED");
         if (firstFailed) openDrawer(firstFailed.id);
       });
+      el.clearBoardBtn.addEventListener("click", openClearModal);
+      el.cancelClearBtn.addEventListener("click", closeClearModal);
+      el.clearModalBackdrop.addEventListener("click", (ev) => {
+        if (ev.target === el.clearModalBackdrop) closeClearModal();
+      });
+      el.clearUnfinishedBtn.addEventListener("click", () => clearBoardFromUi(false));
+      el.clearAllBtn.addEventListener("click", () => clearBoardFromUi(true));
+      el.deleteTaskBtn.addEventListener("click", deleteSelectedTask);
       el.closeDrawerBtn.addEventListener("click", closeDrawer);
       el.drawerBackdrop.addEventListener("click", (ev) => {
         if (ev.target === el.drawerBackdrop) closeDrawer();
@@ -1305,7 +1652,7 @@
       });
 
       window.setInterval(updateTimers, 1000);
-      fetchBoard();
+      fetchRepo().then(fetchBoard);
       connectStream();
     })();
   </script>

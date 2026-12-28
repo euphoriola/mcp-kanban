@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import subprocess
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -98,6 +99,9 @@ class TestMCPServerIntegration:
                     tools_resp = await session.list_tools()
                     tool_names = {t.name for t in tools_resp.tools}
                     assert tool_names == {
+                        "set_repo",
+                        "delete_task",
+                        "clear_board",
                         "list_agents",
                         "create_task",
                         "dispatch_worker",
@@ -517,3 +521,248 @@ class TestMCPServerIntegration:
                         await session.call_tool("wait_runs", {"timeout_seconds": 0.1})
                     )
                     assert wait_res_2["unread_human_notes"] == []
+
+    async def test_dynamic_repo_switching_isolation_and_active_run_guard(
+        self, make_config, mock_cli_script, tmp_path: Path
+    ) -> None:
+        def _init_repo(path: Path) -> Path:
+            path.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "-C", str(path), "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(path), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+            (path / "README.md").write_text(f"# {path.name}\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(path), "add", "README.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(path), "commit", "-m", "init"], check=True, capture_output=True)
+            return path
+
+        repo_a = _init_repo(tmp_path / "repo_alpha")
+        repo_a_sub = repo_a / "subdir"
+        repo_a_sub.mkdir()
+        repo_b = _init_repo(tmp_path / "repo_beta")
+        not_a_repo = tmp_path / "plain_dir"
+        not_a_repo.mkdir()
+
+        ready_file = tmp_path / "slow_b_ready.txt"
+        fast_cmd = mock_cli_script(
+            """
+            import pathlib
+            cwd_name = pathlib.Path.cwd().name
+            pathlib.Path(f"created_in_{cwd_name}.txt").write_text("ok\\n", encoding="utf-8")
+            print(f"[PROGRESS] wrote file in {cwd_name}", flush=True)
+            """,
+            name="dyn_fast_worker",
+        )
+        slow_cmd = mock_cli_script(
+            f"""
+            import pathlib, time
+            pathlib.Path({str(ready_file)!r}).write_text("ready", encoding="utf-8")
+            print("[PROGRESS] sleeping in repo_b", flush=True)
+            time.sleep(60)
+            """,
+            name="dyn_slow_worker",
+        )
+
+        cfg = make_config(
+            omit_repo=True,
+            agents={
+                "w-fast": {
+                    "adapter": "opencode",
+                    "role": "worker",
+                    "allowed_lanes": ["code", "readonly"],
+                    "auth_mode": "subscription",
+                    "command": fast_cmd,
+                },
+                "w-slow": {
+                    "adapter": "opencode",
+                    "role": "worker",
+                    "allowed_lanes": ["code"],
+                    "auth_mode": "subscription",
+                    "command": slow_cmd,
+                },
+            },
+        )
+        app = create_app(cfg)
+
+        async with _running_server(app) as base_url:
+            async with streamable_http_client(f"{base_url}/mcp") as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+
+                    # 1. Server starts with no active repo
+                    agents_res = _extract_tool_payload(await session.call_tool("list_agents", {}))
+                    assert agents_res["active_repo"] is None
+                    assert len(agents_res["agents"]) == 2
+
+                    board_empty = _extract_tool_payload(await session.call_tool("read_board", {}))
+                    assert board_empty["active_repo"] is None
+                    assert board_empty["tasks"] == []
+
+                    # Task creation before set_repo fails cleanly
+                    err_create = await session.call_tool(
+                        "create_task",
+                        {"title": "Too early", "description": "No repo yet", "lane": "code"},
+                    )
+                    assert err_create.is_error
+
+                    # Invalid repo paths fail validation
+                    assert (
+                        await session.call_tool("set_repo", {"repo_path": str(tmp_path / "missing")})
+                    ).is_error
+                    assert (
+                        await session.call_tool("set_repo", {"repo_path": str(not_a_repo)})
+                    ).is_error
+
+                    # 2. set_repo on subdirectory normalizes to Git root of repo_a
+                    set_a = _extract_tool_payload(
+                        await session.call_tool("set_repo", {"repo_path": str(repo_a_sub)})
+                    )
+                    assert set_a["active_repo"] == str(repo_a.resolve())
+                    assert set_a["previous_repo"] is None
+                    assert set_a["changed"] is True
+
+                    task_a_id = _extract_tool_payload(
+                        await session.call_tool(
+                            "create_task",
+                            {"title": "Alpha task", "description": "Work in alpha", "lane": "code"},
+                        )
+                    )["task_id"]
+                    run_a = _extract_tool_payload(
+                        await session.call_tool(
+                            "dispatch_worker",
+                            {"task_id": task_a_id, "agent_name": "w-fast"},
+                        )
+                    )
+                    wait_a = _extract_tool_payload(
+                        await session.call_tool(
+                            "wait_runs",
+                            {"run_ids": [run_a["run_id"]], "timeout_seconds": 10.0},
+                        )
+                    )
+                    assert wait_a["runs"][0]["task_status"] == "REVIEW"
+                    assert (repo_a / "created_in_repo_alpha.txt").is_file()
+                    assert not (repo_b / "created_in_repo_alpha.txt").exists()
+
+                    # Also create a DONE (readonly) task in repo_a to verify DONE preservation
+                    task_a_done_id = _extract_tool_payload(
+                        await session.call_tool(
+                            "create_task",
+                            {"title": "Alpha research", "description": "Readonly", "lane": "readonly"},
+                        )
+                    )["task_id"]
+                    run_a_done = _extract_tool_payload(
+                        await session.call_tool(
+                            "dispatch_worker",
+                            {"task_id": task_a_done_id, "agent_name": "w-fast"},
+                        )
+                    )
+                    wait_a_done = _extract_tool_payload(
+                        await session.call_tool(
+                            "wait_runs",
+                            {"run_ids": [run_a_done["run_id"]], "timeout_seconds": 10.0},
+                        )
+                    )
+                    assert wait_a_done["runs"][0]["task_status"] == "DONE"
+
+                    # Repeated set_repo on the ALREADY-ACTIVE repo MUST NOT clear tasks
+                    repeat_a = _extract_tool_payload(
+                        await session.call_tool("set_repo", {"repo_path": str(repo_a)})
+                    )
+                    assert repeat_a["changed"] is False
+                    assert repeat_a["cleared_task_count"] == 0
+                    assert repeat_a["task_count"] == 2
+
+                    # 3. Switch to repo_b while repo_a task is in REVIEW (no active run) -> allowed
+                    set_b = _extract_tool_payload(
+                        await session.call_tool("set_repo", {"repo_path": str(repo_b)})
+                    )
+                    assert set_b["active_repo"] == str(repo_b.resolve())
+                    assert set_b["previous_repo"] == str(repo_a.resolve())
+                    assert set_b["changed"] is True
+                    assert set_b["task_count"] == 0
+                    assert set_b["board_dir"] != set_a["board_dir"]
+
+                    board_b = _extract_tool_payload(await session.call_tool("read_board", {}))
+                    assert board_b["active_repo"] == str(repo_b.resolve())
+                    assert board_b["tasks"] == []
+
+                    # 4. Active run in repo_b blocks switching, deleting, and clearing
+                    task_b_id = _extract_tool_payload(
+                        await session.call_tool(
+                            "create_task",
+                            {"title": "Beta slow", "description": "Hold lock", "lane": "code"},
+                        )
+                    )["task_id"]
+                    run_b = _extract_tool_payload(
+                        await session.call_tool(
+                            "dispatch_worker",
+                            {"task_id": task_b_id, "agent_name": "w-slow"},
+                        )
+                    )
+                    await _wait_for_file(ready_file, timeout=5.0)
+
+                    assert (
+                        await session.call_tool("set_repo", {"repo_path": str(repo_a)})
+                    ).is_error
+                    assert (
+                        await session.call_tool("delete_task", {"task_id": task_b_id})
+                    ).is_error
+                    assert (
+                        await session.call_tool("clear_board", {"include_done": False})
+                    ).is_error
+
+                    # Cancel active run in repo_b, then switch back to repo_a with keep_existing=True
+                    await session.call_tool(
+                        "cancel_run",
+                        {"run_id": run_b["run_id"], "reason": "Switching repo"},
+                    )
+                    back_a_keep = _extract_tool_payload(
+                        await session.call_tool(
+                            "set_repo",
+                            {"repo_path": str(repo_a), "keep_existing": True},
+                        )
+                    )
+                    assert back_a_keep["active_repo"] == str(repo_a.resolve())
+                    assert back_a_keep["cleared_task_count"] == 0
+                    assert back_a_keep["task_count"] == 2
+
+                    board_a_kept = _extract_tool_payload(await session.call_tool("read_board", {}))
+                    assert {t["id"] for t in board_a_kept["tasks"]} == {task_a_id, task_a_done_id}
+
+                    # 5. Switch to repo_b (clears Beta slow TODO) then back to repo_a with default
+                    #    keep_existing=False -> clears REVIEW leftover, keeps DONE history!
+                    back_b_clean = _extract_tool_payload(
+                        await session.call_tool("set_repo", {"repo_path": str(repo_b)})
+                    )
+                    assert back_b_clean["cleared_task_count"] == 1
+                    assert back_b_clean["task_count"] == 0
+
+                    back_a_clean = _extract_tool_payload(
+                        await session.call_tool("set_repo", {"repo_path": str(repo_a)})
+                    )
+                    assert back_a_clean["cleared_task_count"] == 1
+                    assert back_a_clean["task_count"] == 1
+
+                    board_a_clean = _extract_tool_payload(await session.call_tool("read_board", {}))
+                    assert len(board_a_clean["tasks"]) == 1
+                    assert board_a_clean["tasks"][0]["id"] == task_a_done_id
+                    assert board_a_clean["tasks"][0]["status"] == "DONE"
+
+                    # Code lane lock was released when REVIEW leftover was cleared -> new code task succeeds
+                    fresh_code_id = _extract_tool_payload(
+                        await session.call_tool(
+                            "create_task",
+                            {"title": "Fresh code", "description": "Should acquire code lane", "lane": "code"},
+                        )
+                    )["task_id"]
+                    del_res = _extract_tool_payload(
+                        await session.call_tool("delete_task", {"task_id": fresh_code_id})
+                    )
+                    assert del_res["deleted"] is True
+                    assert del_res["task_id"] == fresh_code_id
+
+                    # clear_board(include_done=True) removes remaining DONE task too
+                    clear_all = _extract_tool_payload(
+                        await session.call_tool("clear_board", {"include_done": True})
+                    )
+                    assert clear_all["deleted_count"] == 1
+                    assert clear_all["remaining_task_count"] == 0

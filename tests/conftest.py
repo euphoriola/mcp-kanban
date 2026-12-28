@@ -61,6 +61,7 @@ def make_config(tmp_path: Path, tmp_git_repo: Path) -> Callable[..., AppConfig]:
         agents: dict[str, dict[str, Any]] | None = None,
         env_vars: dict[str, str] | None = None,
         repo: Path | str | None = None,
+        omit_repo: bool = False,
         board_dir: Path | str | None = None,
         default_timeout_minutes: int = 15,
         repo_override: Path | str | None = None,
@@ -104,10 +105,11 @@ def make_config(tmp_path: Path, tmp_git_repo: Path) -> Callable[..., AppConfig]:
             }
 
         payload: dict[str, Any] = {
-            "repo": str(repo if repo is not None else tmp_git_repo),
             "default_timeout_minutes": default_timeout_minutes,
             "agents": agents,
         }
+        if not omit_repo:
+            payload["repo"] = str(repo if repo is not None else tmp_git_repo)
         if board_dir is not None:
             payload["board_dir"] = str(board_dir)
 

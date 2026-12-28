@@ -151,6 +151,24 @@ class TestConfigLoadingAndAuthDefaults:
         with pytest.raises(ConfigError, match="does not exist"):
             make_config(repo=tmp_path / "does-not-exist", verify_repo=True)
 
+    def test_omitted_repo_is_allowed_for_dynamic_runtime_selection(
+        self, tmp_path: Path, make_config
+    ) -> None:
+        cfg = make_config(omit_repo=True, verify_repo=True)
+        assert cfg.repo is None
+        assert cfg.board_dir is not None
+
+        repo_a = tmp_path / "alpha"
+        repo_b = tmp_path / "beta"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        dir_a = cfg.repo_board_dir(repo_a)
+        dir_b = cfg.repo_board_dir(repo_b)
+        assert dir_a != dir_b
+        assert dir_a.parent == (cfg.board_dir / "repos").resolve()
+        assert dir_a.name.startswith("alpha-")
+        assert dir_b.name.startswith("beta-")
+
 
 class TestEnvIsolationAndPublicInfo:
     def test_dotenv_does_not_leak_into_os_environ_and_os_environ_overrides_dotenv(

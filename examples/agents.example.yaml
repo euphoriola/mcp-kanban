@@ -1,7 +1,9 @@
-# Copy to agents.yaml in repo root (ignored by git) and adjust paths/models.
+# Copy to agents.yaml in repo root (ignored by git) and adjust models/endpoints.
 # Put actual API keys in .env (also ignored by git), never commit secrets.
 
-repo: "/path/to/your/git-repo"
+# Optional default target Git repository. Omit to start as a repo-agnostic service
+# and let the Coordinator call set_repo(repo_path) dynamically at runtime.
+# repo: "/path/to/your/git-repo"
 default_timeout_minutes: 15
 
 agents:

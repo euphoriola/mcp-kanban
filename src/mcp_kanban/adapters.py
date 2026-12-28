@@ -113,7 +113,10 @@ def build_invocation(
         return CLIInvocation(argv=argv, env=env, cleanup_paths=cleanup_paths)
 
     if agent.adapter == "opencode":
-        argv = [*base_cmd, "run"]
+        # --standalone: run an isolated private server so per-run OPENCODE_CONFIG
+        #   and OPENAI_API_KEY are honored instead of a shared background daemon.
+        # --auto: auto-approve non-denied permissions in headless execution.
+        argv = [*base_cmd, "run", "--standalone", "--auto"]
         if agent.model:
             argv.extend(["-m", agent.model])
         if agent.base_url:
